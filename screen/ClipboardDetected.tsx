@@ -1,11 +1,11 @@
-import React, { useCallback, useMemo } from 'react';
-import { Image, LayoutChangeEvent, Platform, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { AccessibilityInfo, Image, LayoutChangeEvent, Platform, ScrollView, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
-import { RouteProp, useFocusEffect, useNavigation, useRoute } from '@react-navigation/native';
+import { RouteProp, useIsFocused, useNavigation, useRoute } from '@react-navigation/native';
 import { NativeStackNavigationProp } from '@react-navigation/native-stack';
 
 import triggerHapticFeedback, { HapticFeedbackTypes } from '../blue_modules/hapticFeedback';
-import { CLIPBOARD_SHEET_VISIBLE_MIN_HEIGHT, setClipboardSheetFocused, setLastSeenClipboardHash } from '../blue_modules/clipboard';
+import { CLIPBOARD_SHEET_VISIBLE_MIN_HEIGHT, setLastSeenClipboardHash } from '../blue_modules/clipboard';
 import { ClipboardPaymentKind } from '../blue_modules/clipboardPayment';
 import Button from '../components/Button';
 import ClipboardDetectedItem from '../components/ClipboardDetectedItem';
@@ -18,6 +18,10 @@ import { DetailViewStackParamList } from '../navigation/DetailViewStackParamList
 
 type NavigationProps = NativeStackNavigationProp<DetailViewStackParamList, 'ClipboardDetected'>;
 type RouteProps = RouteProp<DetailViewStackParamList, 'ClipboardDetected'>;
+type Payment = Pick<DetailViewStackParamList['ClipboardDetected'], 'payload' | 'kind' | 'contentHash'>;
+
+const samePayment = (first: Payment, second: Payment) =>
+  first.payload === second.payload && first.kind === second.kind && first.contentHash === second.contentHash;
 
 export const ClipboardDetectedHeaderTitle = () => {
   const { colors } = useTheme();
@@ -51,10 +55,17 @@ const copyForKind = (kind: ClipboardPaymentKind) => {
 
 const ClipboardDetected = () => {
   const navigation = useNavigation<NavigationProps>();
-  const routeParams = useRoute<RouteProps>().params;
+  const isFocused = useIsFocused();
+  const route = useRoute<RouteProps>();
+  const routeParams = route.params;
   const payload = routeParams?.payload ?? '';
   const kind = routeParams?.kind ?? ClipboardPaymentKind.Bitcoin;
   const contentHash = routeParams?.contentHash;
+  const isVisible = useRef(false);
+  const payment = { payload, kind, contentHash };
+  const [reviewedPayment, setReviewedPayment] = useState<Payment>(payment);
+  const needsReview = !samePayment(payment, reviewedPayment);
+  const announcedPayment = useRef<Payment | null>(null);
   const theme = useTheme();
   const { colors } = theme;
   const { wallets, addWallet, saveToDisk, setSharedCosigner } = useStorage();
@@ -77,23 +88,51 @@ const ClipboardDetected = () => {
   const { kindMessage, actionTitle } = copyForKind(kind);
   const accessibilityHint = `${actionTitle}. ${kindMessage}`;
 
-  useFocusEffect(
-    useCallback(() => {
-      setClipboardSheetFocused(true);
-      return () => setClipboardSheetFocused(false);
-    }, []),
-  );
-
   const persistIfVisible = useCallback(
     (event: LayoutChangeEvent) => {
-      if (event.nativeEvent.layout.height < CLIPBOARD_SHEET_VISIBLE_MIN_HEIGHT) return;
-      setClipboardSheetFocused(true);
+      isVisible.current = event.nativeEvent.layout.height >= CLIPBOARD_SHEET_VISIBLE_MIN_HEIGHT;
+      if (!isFocused || !isVisible.current) return;
       if (contentHash) setLastSeenClipboardHash(contentHash).catch(() => {});
     },
-    [contentHash],
+    [contentHash, isFocused],
   );
 
+  useEffect(() => {
+    if (isFocused && isVisible.current && contentHash) setLastSeenClipboardHash(contentHash).catch(() => {});
+  }, [contentHash, isFocused]);
+
+  useEffect(() => {
+    if (!needsReview) {
+      announcedPayment.current = null;
+      return;
+    }
+    const current = { payload, kind, contentHash };
+    if (!isFocused || (announcedPayment.current && samePayment(announcedPayment.current, current))) return;
+    announcedPayment.current = current;
+    AccessibilityInfo.announceForAccessibility(loc.wallets.clipboard_changed);
+  }, [contentHash, isFocused, kind, needsReview, payload]);
+
+  const paymentIsCurrent = useCallback(() => {
+    const state = navigation.getState();
+    const currentRoute = state?.routes[state.index];
+    const current = currentRoute?.params as Payment | undefined;
+    return (
+      isFocused &&
+      currentRoute?.key === route.key &&
+      !!current &&
+      samePayment({ payload, kind, contentHash }, { ...current, kind: current.kind ?? ClipboardPaymentKind.Bitcoin })
+    );
+  }, [contentHash, isFocused, kind, navigation, payload, route.key]);
+
+  const reviewUpdatedPayment = useCallback(() => {
+    if (paymentIsCurrent()) {
+      setReviewedPayment({ payload, kind, contentHash });
+      AccessibilityInfo.announceForAccessibility(loc.wallets.clipboard_review_complete);
+    }
+  }, [contentHash, kind, payload, paymentIsCurrent]);
+
   const handleUseClipboard = useCallback(() => {
+    if (needsReview || !paymentIsCurrent()) return;
     triggerHapticFeedback(HapticFeedbackTypes.ImpactLight);
     if (contentHash) setLastSeenClipboardHash(contentHash).catch(() => {});
     navigation.goBack();
@@ -110,7 +149,7 @@ const ClipboardDetected = () => {
         });
       });
     });
-  }, [addWallet, contentHash, navigation, payload, saveToDisk, setSharedCosigner, wallets]);
+  }, [addWallet, contentHash, navigation, needsReview, payload, paymentIsCurrent, saveToDisk, setSharedCosigner, wallets]);
 
   return (
     <SafeAreaView
@@ -134,15 +173,40 @@ const ClipboardDetected = () => {
           </TouchableOpacity>
         </View>
       )}
-      <View style={styles.content}>
-        <Text style={[styles.kindMessage, stylesHook.kindMessage]} accessibilityHint={accessibilityHint}>
-          {kindMessage}
-        </Text>
-        <ClipboardDetectedItem value={payload} onPress={handleUseClipboard} accessibilityHint={accessibilityHint} />
-      </View>
-      <View style={styles.footer}>
-        <Button testID="ClipboardDetectedUse" title={actionTitle} accessibilityHint={accessibilityHint} onPress={handleUseClipboard} />
-      </View>
+      <ScrollView contentContainerStyle={styles.scrollContent}>
+        <View style={styles.content}>
+          <Text style={[styles.kindMessage, stylesHook.kindMessage]} accessibilityHint={accessibilityHint}>
+            {kindMessage}
+          </Text>
+          {needsReview && <Text style={[styles.kindMessage, stylesHook.kindMessage]}>{loc.wallets.clipboard_changed}</Text>}
+          <ClipboardDetectedItem
+            testID="ClipboardDetectedItem"
+            value={payload}
+            onPress={handleUseClipboard}
+            disabled={needsReview}
+            accessibilityHint={accessibilityHint}
+          />
+        </View>
+        <View style={styles.footer}>
+          {needsReview ? (
+            <Button
+              testID="ClipboardDetectedReview"
+              title={loc.wallets.clipboard_reviewed}
+              accessibilityHint={loc.wallets.clipboard_review_hint}
+              style={styles.footerButton}
+              onPress={reviewUpdatedPayment}
+            />
+          ) : (
+            <Button
+              testID="ClipboardDetectedUse"
+              title={actionTitle}
+              accessibilityHint={accessibilityHint}
+              style={styles.footerButton}
+              onPress={handleUseClipboard}
+            />
+          )}
+        </View>
+      </ScrollView>
     </SafeAreaView>
   );
 };
@@ -170,7 +234,11 @@ const styles = StyleSheet.create({
     borderRadius: 15,
   },
   safeArea: {
+    flex: 1,
     minHeight: 280,
+  },
+  scrollContent: {
+    flexGrow: 1,
   },
   content: {
     paddingHorizontal: 16,
@@ -180,6 +248,12 @@ const styles = StyleSheet.create({
     fontSize: 15,
     lineHeight: 22,
     marginBottom: 12,
+  },
+  footerButton: {
+    height: 'auto',
+    minHeight: 48,
+    maxHeight: undefined,
+    paddingVertical: 12,
   },
   footer: {
     paddingHorizontal: 16,
